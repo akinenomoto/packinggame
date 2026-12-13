@@ -3,6 +3,16 @@ using UnityEngine;
 
 public class Item3DController : MonoBehaviour
 {
+
+    [Header("配置オフセット")]
+    public float placementOffsetY = 0f;
+
+    public void PlaceAt(Vector3 worldPos)
+   { 
+    transform.position = new Vector3(worldPos.x, worldPos.y + placementOffsetY, worldPos.z);
+    IsPlaced = true;
+    SetHighlight(false);
+   }
     [Header("Shape")]
     public Vector3Int[] baseShape = { new Vector3Int(0, 0, 0) };
 
@@ -36,13 +46,6 @@ public class Item3DController : MonoBehaviour
     {
         _rotY = (_rotY + 1) % 4;
         transform.rotation = Quaternion.Euler(0, _rotY * 90f, 0);
-    }
-
-    public void PlaceAt(Vector3 worldPos)
-    {
-        transform.position = worldPos;
-        IsPlaced = true;
-        SetHighlight(false);
     }
 
     public List<Vector3Int> GetCells(Vector3Int origin)
