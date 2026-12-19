@@ -11,6 +11,17 @@ public class TransportSimulator : MonoBehaviour
     [Header("参照")]
     [Tooltip("荷台の床・壁を子に持つ親（Truck_Skin01）")]
     public Transform truckRoot;
+    [Tooltip("荷台を覆う外装（Container_Body の GameObject）。走行中は表示し、停止したら隠して中を見せる。空なら TruckManager の Container Body を使う")]
+    public GameObject containerBody;
+    [Tooltip("荷物の位置判定に使うグリッド。空なら自動で探す")]
+    public Grid3DManager grid;
+
+    [Header("飛び出し防止の見えない壁")]
+    public bool useWalls = true;
+    [Tooltip("グリッドの外側に足す余白 [m]（家具が枠より大きい分）")]
+    public float wallMargin = 0.6f;
+    [Tooltip("グリッドの上に足す高さ [m]")]
+    public float ceilingExtra = 1.5f;
 
     [Header("走行パラメータ")]
     [Tooltip("トラックの進行方向（ワールド）。逆に動くときは (0,0,-1) にする")]
@@ -57,6 +68,11 @@ public class TransportSimulator : MonoBehaviour
     PhysicsMaterial _mat;
     bool _running;
     bool _active;      // 物理を与えた状態かどうか
+    bool _containerWasActive;
+    GameObject _container;
+    GameObject _walls;
+    readonly List<Collider> _containerColliders = new List<Collider>();
+    bool _insideShown;
     float _t;
     float _dist;
 
@@ -119,13 +135,80 @@ public class TransportSimulator : MonoBehaviour
         _truckStartPos = _truckRb.position;
         _truckStartRot = _truckRb.rotation;
 
+        if (useWalls) BuildWalls();
         foreach (var st in _states) AddItemPhysics(st);
+
+        // 走行中は外装を表示する（外装のコライダーは荷物に干渉しないよう輸送中だけ無効化）
+        _container = containerBody;
+        if (_container == null && TruckManager.Instance != null) _container = TruckManager.Instance.containerBody;
+        _containerColliders.Clear();
+        if (_container != null)
+        {
+            _containerWasActive = _container.activeSelf;
+            foreach (var c in _container.GetComponentsInChildren<Collider>(true))
+                if (c.enabled) { c.enabled = false; _containerColliders.Add(c); }
+            _container.SetActive(true);
+        }
+        else Debug.LogWarning("[Transport] Container Body が見つかりません（Inspectorで割り当ててください）");
+        _insideShown = false;
 
         _t = 0f;
         _dist = 0f;
         _running = true;
         _active = true;
         Debug.Log($"[Transport] 開始：{_states.Count} 個のアイテム（Yキーで元に戻す）");
+    }
+
+    // グリッド範囲を囲む見えない壁（床・天井・4面）を荷台の子として作る
+    void BuildWalls()
+    {
+        var g = grid;
+        if (g == null && TruckManager.Instance != null) g = TruckManager.Instance.grid;
+        if (g == null) g = FindFirstObjectByType<Grid3DManager>();
+        if (g == null)
+        {
+            Debug.LogWarning("[Transport] Grid3DManager が見つからないため壁を作れません");
+            return;
+        }
+
+        Vector3 size = new Vector3(g.xSize, g.ySize, g.zSize) * g.cellSize;
+        Vector3 min = g.gridOrigin;
+        Vector3 max = min + size;
+        float m = wallMargin, t = 1f; // t = 壁の厚み
+        Vector3 c = (min + max) * 0.5f;
+        float ex = size.x + 2 * m, ey = size.y + ceilingExtra, ez = size.z + 2 * m;
+        float cy = min.y + ey * 0.5f;
+
+        _walls = new GameObject("TransportWalls");
+        _walls.transform.SetParent(truckRoot, true);
+        _walls.transform.position = Vector3.zero;
+        _walls.transform.rotation = Quaternion.identity;
+        _walls.transform.localScale = Vector3.one;
+
+        // 親(truckRoot)のスケールを打ち消して、ワールド寸法どおりの壁にする
+        AddWall("Floor",  new Vector3(c.x, min.y - t * 0.5f, c.z), new Vector3(ex + 2 * t, t, ez + 2 * t));
+        AddWall("Ceil",   new Vector3(c.x, min.y + ey + t * 0.5f, c.z), new Vector3(ex + 2 * t, t, ez + 2 * t));
+        AddWall("Left",   new Vector3(c.x - ex * 0.5f - t * 0.5f, cy, c.z), new Vector3(t, ey + 2 * t, ez + 2 * t));
+        AddWall("Right",  new Vector3(c.x + ex * 0.5f + t * 0.5f, cy, c.z), new Vector3(t, ey + 2 * t, ez + 2 * t));
+        AddWall("Back",   new Vector3(c.x, cy, c.z - ez * 0.5f - t * 0.5f), new Vector3(ex + 2 * t, ey + 2 * t, t));
+        AddWall("Front",  new Vector3(c.x, cy, c.z + ez * 0.5f + t * 0.5f), new Vector3(ex + 2 * t, ey + 2 * t, t));
+        Debug.Log($"[Transport] 見えない壁を作成：範囲 {ex:F1} x {ey:F1} x {ez:F1}（余白 {m}）");
+    }
+
+    void AddWall(string name, Vector3 worldCenter, Vector3 worldSize)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(_walls.transform, true);
+        go.transform.position = worldCenter;
+        go.transform.rotation = Quaternion.identity;
+        Vector3 ls = go.transform.lossyScale;
+        go.transform.localScale = new Vector3(
+            worldSize.x / Mathf.Max(1e-4f, Mathf.Abs(ls.x)),
+            worldSize.y / Mathf.Max(1e-4f, Mathf.Abs(ls.y)),
+            worldSize.z / Mathf.Max(1e-4f, Mathf.Abs(ls.z)));
+        var bc = go.AddComponent<BoxCollider>();
+        bc.size = Vector3.one;
+        bc.sharedMaterial = _mat;
     }
 
     void AddItemPhysics(ItemState st)
@@ -196,6 +279,13 @@ public class TransportSimulator : MonoBehaviour
         _dist += Speed(_t) * dt;
         _truckRb.MovePosition(_truckStartPos + forwardDir.normalized * _dist);
 
+        // 停止したら外装を隠して、荷台の中の様子が見えるようにする
+        if (!_insideShown && _t >= accelTime + cruiseTime + brakeTime)
+        {
+            _insideShown = true;
+            if (_container != null) _container.SetActive(false);
+        }
+
         if (_t >= TotalTime)
         {
             _running = false;
@@ -244,6 +334,12 @@ public class TransportSimulator : MonoBehaviour
             if (_addedTruckRb) Destroy(_truckRb);
             else _truckRb.isKinematic = _truckWasKinematic;
         }
+
+        if (_walls != null) Destroy(_walls);
+        _walls = null;
+        foreach (var c in _containerColliders) if (c != null) c.enabled = true;
+        _containerColliders.Clear();
+        if (_container != null) _container.SetActive(_containerWasActive);
 
         _states.Clear();
         _active = false;
