@@ -43,6 +43,11 @@ public class TransportSimulator : MonoBehaviour
     public float movedThreshold = 0.5f;  // 荷台上での移動量 [m]
     public float tiltThreshold = 30f;    // 傾き [度]
 
+    [Header("スコア表示")]
+    public bool showScore = true;
+    [Tooltip("ずれた荷物の得点割合（無事=1、転倒=0）")]
+    [Range(0f, 1f)] public float movedPointRatio = 0.5f;
+
     [Header("キー")]
     public KeyCode startKey = KeyCode.T;
     public KeyCode resetKey = KeyCode.Y;
@@ -57,6 +62,9 @@ public class TransportSimulator : MonoBehaviour
         public readonly List<Collider> disabled = new List<Collider>();
         public BoxCollider added;
         public Rigidbody rb;
+        public PhysicsMaterial mat;
+        public float mass;
+        public float weight = 1f;
     }
 
     readonly List<ItemState> _states = new List<ItemState>();
@@ -75,6 +83,13 @@ public class TransportSimulator : MonoBehaviour
     bool _insideShown;
     float _t;
     float _dist;
+    bool _reported;
+    int _score;
+    readonly List<string> _lines = new List<string>();
+    GUIStyle _titleStyle, _bodyStyle, _bigStyle;
+
+    public bool IsActive => _active;   // 輸送テスト中（Tで開始〜Yで戻すまで）
+    public Transform TruckRoot => truckRoot;
 
     float TotalTime => accelTime + cruiseTime + brakeTime + holdTime;
 
@@ -139,8 +154,7 @@ public class TransportSimulator : MonoBehaviour
         foreach (var st in _states) AddItemPhysics(st);
 
         // 走行中は外装を表示する（外装のコライダーは荷物に干渉しないよう輸送中だけ無効化）
-        _container = containerBody;
-        if (_container == null && TruckManager.Instance != null) _container = TruckManager.Instance.containerBody;
+        _container = ResolveContainer();
         _containerColliders.Clear();
         if (_container != null)
         {
@@ -154,9 +168,35 @@ public class TransportSimulator : MonoBehaviour
 
         _t = 0f;
         _dist = 0f;
+        _reported = false;
+        _lines.Clear();
         _running = true;
         _active = true;
         Debug.Log($"[Transport] 開始：{_states.Count} 個のアイテム（Yキーで元に戻す）");
+    }
+
+    // 使える Container を探す。破棄済み・不正な参照は読み飛ばし、どれを使ったかログに出す
+    GameObject ResolveContainer()
+    {
+        var cands = new List<(string label, GameObject go)>();
+        cands.Add(("TransportSimulator.containerBody", containerBody));
+        if (TruckManager.Instance != null)
+            cands.Add(("TruckManager.containerBody", TruckManager.Instance.containerBody));
+        foreach (var (label, go) in cands)
+        {
+            try
+            {
+                if (go == null) continue;
+                bool _ = go.activeSelf; // 触れるか確認
+                Debug.Log($"[Transport] Container：{label} = {go.name}（scene={go.scene.name}, activeSelf={go.activeSelf}）");
+                return go;
+            }
+            catch (System.Exception e)
+            {
+                Debug.LogWarning($"[Transport] {label} は使えません（{e.GetType().Name}）。次の候補を試します");
+            }
+        }
+        return null;
     }
 
     // グリッド範囲を囲む見えない壁（床・天井・4面）を荷台の子として作る
@@ -225,13 +265,28 @@ public class TransportSimulator : MonoBehaviour
         var box = root.gameObject.AddComponent<BoxCollider>();
         box.center = lb.center;
         box.size = lb.size;
-        box.sharedMaterial = _mat;
+        var data = root.GetComponent<ItemPhysicsData>();
+        if (data != null)
+        {
+            // 荷物ごとの摩擦（重さ・摩擦はアイテムの ItemPhysicsData から）
+            st.mat = new PhysicsMaterial("TransportItem_" + root.name)
+            {
+                dynamicFriction = data.friction,
+                staticFriction = data.friction + 0.1f,
+                bounciness = 0f,
+                frictionCombine = PhysicsMaterialCombine.Minimum
+            };
+            box.sharedMaterial = st.mat;
+        }
+        else box.sharedMaterial = _mat;
         st.added = box;
 
         var rb = root.gameObject.AddComponent<Rigidbody>();
         Vector3 ls = root.lossyScale;
         float volume = Mathf.Abs(lb.size.x * ls.x * lb.size.y * ls.y * lb.size.z * ls.z);
-        rb.mass = Mathf.Max(minMass, volume * massPerCubicMeter);
+        rb.mass = data != null ? Mathf.Max(0.1f, data.mass) : Mathf.Max(minMass, volume * massPerCubicMeter);
+        st.mass = rb.mass;
+        st.weight = data != null ? Mathf.Max(0f, data.scoreWeight) : 1f;
         rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
         rb.interpolation = RigidbodyInterpolation.Interpolate;
         st.rb = rb;
@@ -296,6 +351,8 @@ public class TransportSimulator : MonoBehaviour
     void Report()
     {
         int moved = 0, tilted = 0;
+        float points = 0f, totalWeight = 0f;
+        _lines.Clear();
         foreach (var st in _states)
         {
             Vector3 nowLocal = truckRoot.InverseTransformPoint(st.item.transform.position);
@@ -305,10 +362,38 @@ public class TransportSimulator : MonoBehaviour
             bool isTilted = tilt > tiltThreshold;
             if (isMoved) moved++;
             if (isTilted) tilted++;
+            points += st.weight * (isTilted ? 0f : (isMoved ? movedPointRatio : 1f));
+            totalWeight += st.weight;
+            _lines.Add($"{st.item.name} ({st.mass:F0}kg)   " + (isTilted ? "転倒" : (isMoved ? "ずれた" : "無事")));
             Debug.Log($"[Transport] {st.item.name}: 荷台上の移動 {d:F2} / 傾き {tilt:F0}°"
                       + (isMoved ? " 【移動】" : "") + (isTilted ? " 【転倒】" : ""));
         }
+        _score = Mathf.RoundToInt(100f * points / Mathf.Max(0.0001f, totalWeight));
+        _reported = true;
+        Debug.Log($"[Transport] スコア {_score} 点");
         Debug.Log($"[Transport] 結果：{_states.Count} 個中 移動 {moved} 個 / 転倒 {tilted} 個（Yキーで元に戻す）");
+    }
+
+    void OnGUI()
+    {
+        if (!showScore || !_active) return;
+        if (_titleStyle == null)
+        {
+            _titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 22, fontStyle = FontStyle.Bold };
+            _bodyStyle = new GUIStyle(GUI.skin.label) { fontSize = 18 };
+            _bigStyle = new GUIStyle(GUI.skin.label) { fontSize = 48, fontStyle = FontStyle.Bold };
+        }
+        float h = _reported ? 140f + _lines.Count * 26f : 70f;
+        GUI.Box(new Rect(20, 20, 320, h), GUIContent.none);
+        if (!_reported)
+        {
+            GUI.Label(new Rect(36, 30, 290, 36), "輸送中…", _titleStyle);
+            return;
+        }
+        GUI.Label(new Rect(36, 26, 290, 32), "輸送結果", _titleStyle);
+        GUI.Label(new Rect(36, 56, 290, 64), $"{_score} 点", _bigStyle);
+        for (int i = 0; i < _lines.Count; i++)
+            GUI.Label(new Rect(36, 124 + i * 26, 290, 26), _lines[i], _bodyStyle);
     }
 
     void ResetAll()
@@ -318,6 +403,7 @@ public class TransportSimulator : MonoBehaviour
 
         foreach (var st in _states)
         {
+            if (st.mat != null) Destroy(st.mat);
             if (st.rb != null)
             {
                 st.rb.isKinematic = true;
@@ -342,6 +428,8 @@ public class TransportSimulator : MonoBehaviour
         if (_container != null) _container.SetActive(_containerWasActive);
 
         _states.Clear();
+        _reported = false;
+        _lines.Clear();
         _active = false;
         Debug.Log("[Transport] 元の位置に戻しました");
     }
